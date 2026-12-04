@@ -108,9 +108,9 @@ Update the status column as each report is added.
 Add screenshots to the `screenshots/` folder, then remove the comment marks around the lines below.
 
 
-[WordPress site running](screenshots/01-site.png)
-[LVM volume for /var/www](screenshots/02-lvm.png)
-[Hourly health check timer](screenshots/03-timer.png)
+![WordPress site running](screenshots/01-site.png)
+![LVM volume for /var/www](screenshots/02-lvm.png)
+![Hourly health check timer](screenshots/03-timer.png)
 
 
 ## What I learned
