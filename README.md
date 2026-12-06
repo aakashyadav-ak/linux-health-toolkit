@@ -84,7 +84,7 @@ Each incident has its own report in `incidents/` with: symptom, commands used, r
 
 | # | Incident | Main skill | Status |
 |---|---|---|---|
-| 1 | Site down (connection refused) | systemd, ports | Planned |
+| 1 | Site down (connection refused) | systemd, ports | Done |
 | 2 | Site times out while Apache is running | firewalld | Planned |
 | 3 | 403 Forbidden | SELinux labels, permissions | Planned |
 | 4 | Database connection error | MySQL service, credentials, logs | Planned |
