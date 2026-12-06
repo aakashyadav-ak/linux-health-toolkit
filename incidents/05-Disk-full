@@ -1,0 +1,174 @@
+# Incident 05: Disk full on /var/www (fixed by extending LVM online)
+
+| | |
+|---|---|
+| **Priority** | P2 (site pages load, but uploads and updates fail; becomes P1 if left alone) |
+| **Server** | RHEL 10 at 192.168.118.130 |
+| **Affected component** | `/var/www` (LVM volume `vg_web/lv_www`, XFS) |
+| **Result** | Volume grown from 3 GB to 4 GB while mounted. No downtime. |
+
+## 1. Symptom
+
+Writing to the web folder fails with "No space left on device": media uploads, plugin updates, and temporary files stop working. The front page still loads because reading files does not need free space.
+
+## 2. Monitoring gap found first
+
+My `health_check.sh` only checked `/`, but the full filesystem was `/var/www`. I added a check for `/var/www`:
+
+```bash
+WWW_USED=$(df --output=pcent /var/www | tail -1 | tr -dc '0-9')
+```
+
+with a line in the report and an alert when usage reaches the limit (80% by default). Alerts are written to `/var/log/toolkit/alerts.log`.
+
+## 3. Baseline
+
+```bash
+df -h /var/www
+sudo vgs
+sudo lvs
+```
+
+<!-- replace the output below with your own -->
+```
+Filesystem                 Size  Used Avail Use% Mounted on
+/dev/mapper/vg_web-lv_www  3.0G  120M  2.9G   4% /var/www
+
+  VG     #PV #LV #SN Attr   VSize  VFree
+  vg_web   1   1   0 wz--n- <5.00g <2.00g
+```
+
+About 2 GB is left unused in the volume group, so the volume can grow.
+
+## 4. How I caused the incident
+
+```bash
+AVAIL=$(df -BM --output=avail /var/www | tail -1 | tr -dc '0-9')
+sudo fallocate -l $((AVAIL-10))M /var/www/bigfile.img
+df -h /var/www
+sudo dd if=/dev/zero of=/var/www/html/test.dat bs=1M count=50
+sudo rm -f /var/www/html/test.dat
+```
+
+<!-- replace the output below with your own -->
+```
+/dev/mapper/vg_web-lv_www  3.0G  3.0G   10M 100% /var/www
+dd: error writing '/var/www/html/test.dat': No space left on device
+```
+
+## 5. Diagnosis (in order)
+
+**Step 1: Check `/` and all filesystems**
+
+```bash
+df -h /
+df -h
+```
+
+`/` has plenty of free space. The full filesystem is `/var/www`, a separate volume. Checking only `/` would have missed it.
+
+**Step 2: Find what uses the space**
+
+```bash
+sudo du -sh /var/www/* | sort -h
+sudo du -ah /var/www | sort -rh | head -5
+```
+
+<!-- replace the output below with your own -->
+```
+3.0G    /var/www/bigfile.img
+```
+
+**Step 3: Rule out inode exhaustion**
+
+```bash
+df -i /var/www
+```
+
+<!-- replace the output below with your own -->
+```
+IUse% 1%
+```
+
+Inodes are fine. The problem is lack of space, not too many files.
+
+**Step 4: Check that the volume can grow**
+
+```bash
+findmnt /var/www
+sudo vgs
+```
+
+`findmnt` shows the LVM device. `VFree` shows free space in the volume group.
+
+**Step 5: Check the alert from my health check**
+
+```bash
+sudo /usr/local/bin/health_check.sh
+sudo cat /var/log/toolkit/alerts.log
+```
+
+<!-- replace the output below with your own -->
+```
+2026-12-06 16:20:11 ALERT: /var/www at 100% on rhel (limit 80%)
+```
+
+## 6. Root cause
+
+The `/var/www` volume (3 GB) was completely filled by a large file, so no data could be written.
+
+## 7. Fix
+
+I extended the logical volume and the filesystem in one command, while `/var/www` stayed mounted and Apache kept running:
+
+```bash
+sudo lvextend -r -L +1G /dev/vg_web/lv_www
+df -h /var/www
+curl -I http://localhost/
+```
+
+<!-- replace the output below with your own -->
+```
+  Size of logical volume vg_web/lv_www changed from 3.00 GiB (768 extents) to 4.00 GiB (1024 extents).
+  Logical volume vg_web/lv_www successfully resized.
+/dev/mapper/vg_web-lv_www  4.0G  3.0G  1.1G  74% /var/www
+HTTP/1.1 200 OK
+```
+
+- `-L +1G` adds 1 GB.
+- `-r` (`--resizefs`) also grows the XFS filesystem. Without it the volume would be larger, but the filesystem would not.
+
+Then I removed the test file that caused the problem:
+
+```bash
+sudo rm /var/www/bigfile.img
+df -h /var/www
+```
+
+In a real server I would first find out what filled the disk (logs, uploads, backups) and clean up what is safe to remove, then extend only if the data is really needed.
+
+## 8. If the volume group were also full
+
+Add a new virtual disk, then:
+
+```bash
+sudo pvcreate /dev/sdc
+sudo vgextend vg_web /dev/sdc
+sudo lvextend -r -L +1G /dev/vg_web/lv_www
+```
+
+(I described this case but did not test it.)
+
+## 9. Prevention
+
+- Alert at 80% on every important filesystem, not only `/`. My health check now covers `/var/www`.
+- Keep free space in the volume group so volumes can grow quickly.
+- Rotate and limit logs, and review what is stored in the web folder.
+- Remember: XFS can be grown while mounted but cannot be shrunk.
+
+## 10. What I learned
+
+- `df -h /` can look healthy while another filesystem is full. Check every mount point.
+- `df -h` (space) and `df -i` (inodes) are two different kinds of "disk full".
+- `lvextend -r` grows the volume and the filesystem together, online.
+- A monitoring script is only as good as what it checks. I found a gap and fixed it.

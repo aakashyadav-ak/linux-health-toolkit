@@ -1,0 +1,169 @@
+# Incident 06: HTTP 500 after a config change (blank page)
+
+| | |
+|---|---|
+| **Priority** | P1 (the whole site shows a blank page) |
+| **Server** | RHEL 10 at 192.168.118.130 |
+| **Affected component** | `/var/www/html/wp-config.php` (PHP syntax error) |
+| **Result** | Error located by file and line number in the logs and fixed. |
+
+> Real passwords are never written in this report.
+
+## 1. Symptom
+
+After a change to the site configuration, every page returns HTTP 500 and the browser shows a blank white page. There is no WordPress error message at all.
+
+## 2. Baseline
+
+```bash
+curl -I http://localhost/
+systemctl is-active httpd php-fpm mysqld
+```
+
+<!-- replace the output below with your own -->
+```
+HTTP/1.1 200 OK
+active
+active
+active
+```
+
+## 3. How I caused the incident
+
+I saved a backup outside the web folder, found the line number, and removed one semicolon.
+
+```bash
+sudo cp -a /var/www/html/wp-config.php /root/wp-config.php.bak
+sudo grep -n "DB_HOST" /var/www/html/wp-config.php
+sudo vim +93 /var/www/html/wp-config.php
+```
+
+The line changed from:
+
+```php
+define( 'DB_HOST', 'localhost' );
+```
+
+to:
+
+```php
+define( 'DB_HOST', 'localhost' )
+```
+
+## 4. Diagnosis (in order)
+
+**Step 1: Look at the symptom**
+
+```bash
+curl -i http://localhost/
+curl -s http://localhost/ | wc -c
+```
+
+<!-- replace the output below with your own -->
+```
+HTTP/1.1 500 Internal Server Error
+...
+0
+```
+
+Status 500 and an empty page (0 bytes).
+
+**Step 2: Check the services**
+
+```bash
+systemctl is-active httpd php-fpm mysqld
+```
+
+<!-- replace the output below with your own -->
+```
+active
+active
+active
+```
+
+All services are running. In Incident 04 WordPress itself displayed "Error establishing a database connection". Here the page is blank, so PHP failed before WordPress started. That points to a code or syntax error.
+
+**Step 3: Search the logs**
+
+```bash
+sudo grep -ri "parse error" /var/log/php-fpm/ /var/log/httpd/ | tail -3
+```
+
+<!-- replace the output below with your own -->
+```
+/var/log/php-fpm/www-error.log:[06-Dec-2026 16:40:12 Asia/Kolkata] PHP Parse error:  syntax error, unexpected identifier "define" in /var/www/html/wp-config.php on line 94
+```
+
+The log gives the file and the line number. The line reported (94) is the one after the real mistake (93), because PHP notices a missing semicolon only when it reaches the next statement.
+
+**Step 4: Confirm with a syntax check**
+
+```bash
+php -l /var/www/html/wp-config.php
+```
+
+<!-- replace the output below with your own -->
+```
+PHP Parse error:  syntax error, unexpected identifier "define" in /var/www/html/wp-config.php on line 94
+Errors parsing /var/www/html/wp-config.php
+```
+
+**Step 5: Find exactly what changed**
+
+```bash
+sudo diff /root/wp-config.php.bak /var/www/html/wp-config.php
+```
+
+<!-- replace the output below with your own -->
+```
+93c93
+< define( 'DB_HOST', 'localhost' );
+---
+> define( 'DB_HOST', 'localhost' )
+```
+
+`diff` shows only the changed lines, so the password is not displayed.
+
+## 5. Root cause
+
+A missing semicolon at the end of line 93 in `wp-config.php` caused a PHP syntax error. PHP could not load the file, so every request failed with HTTP 500.
+
+## 6. Fix
+
+I added the semicolon back and checked the result:
+
+```bash
+sudo vim +93 /var/www/html/wp-config.php
+php -l /var/www/html/wp-config.php
+curl -I http://localhost/
+sudo diff /root/wp-config.php.bak /var/www/html/wp-config.php && echo "identical to backup"
+```
+
+<!-- replace the output below with your own -->
+```
+No syntax errors detected in /var/www/html/wp-config.php
+HTTP/1.1 200 OK
+identical to backup
+```
+
+## 7. Prevention
+
+- Run `php -l <file>` before relying on an edited PHP file.
+- Keep a backup outside the web root and use `diff` to review the change.
+- If I edit a copy in my home folder, I use `cp` (not `mv`) to put it back, or I run `restorecon`, because `mv` keeps the old SELinux label (see Incident 03).
+- Apache has a similar check: `httpd -t` tests its configuration before a restart.
+
+## 8. How this differs from Incident 04
+
+| | Incident 04 (database) | Incident 06 (syntax error) |
+|---|---|---|
+| Page shown | WordPress message "Error establishing a database connection" | blank page (0 bytes) |
+| HTTP status | 500 | 500 |
+| What failed | WordPress ran, but could not reach MySQL | PHP failed before WordPress started |
+| Where to look | `systemctl status mysqld`, `mysql` login test | PHP error log, `php -l` |
+
+## 9. What I learned
+
+- The same status code (500) can have different causes. The page content and the logs show which one.
+- The error log gives the file and line number. The real mistake is often on the line before the reported one.
+- `php -l` finds syntax errors without running the code, and `diff` shows the exact change against a backup.
