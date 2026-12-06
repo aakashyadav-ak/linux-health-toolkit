@@ -1,0 +1,175 @@
+# Incident 02: Site times out while Apache is running
+
+| | |
+|---|---|
+| **Priority** | P1 (website not reachable for users) |
+| **Server** | RHEL 10 at 192.168.118.130 |
+| **Affected component** | firewalld (`http` service) |
+| **Result** | Site restored with `firewall-cmd --reload`. |
+
+## 1. Symptom
+
+The ticket says: "website is not opening". From the server, everything looks fine. From a user's PC (Windows), the browser keeps loading and then times out.
+
+## 2. Baseline (before breaking anything)
+
+From the Windows PC (PowerShell):
+
+```powershell
+Test-NetConnection -ComputerName 192.168.118.130 -Port 80
+```
+
+```
+ComputerName     : 192.168.118.130
+RemoteAddress    : 192.168.118.130
+RemotePort       : 80
+InterfaceAlias   : VMware Network Adapter VMnet8
+SourceAddress    : 192.168.118.1
+TcpTestSucceeded : True
+```
+
+## 3. How I caused the incident
+
+On the server:
+
+```bash
+sudo firewall-cmd --remove-service=http
+```
+
+This is a **runtime** change. It is lost after `firewall-cmd --reload` or a reboot. The permanent configuration still contains `http`.
+
+## 4. Diagnosis (in order)
+
+**Step 1: Test from the user's side (Windows)**
+
+```powershell
+Test-NetConnection -ComputerName 192.168.118.130 -Port 80
+```
+
+```
+WARNING: TCP connect to (192.168.118.130 : 80) failed
+```
+
+The browser also loads for a long time and then times out. A **timeout** (not "connection refused") usually means a firewall is silently dropping the packets.
+
+**Step 2: Check the service on the server**
+
+```bash
+systemctl is-active httpd
+```
+
+<!-- replace the output below with your own -->
+```
+active
+```
+
+Apache is running, so this is not a service problem (compare with Incident 01).
+
+**Step 3: Check that Apache is listening**
+
+```bash
+ss -tlnp | grep ':80 '
+```
+
+<!-- replace the output below with your own -->
+```
+LISTEN 0 511 *:80 *:* users:(("httpd",pid=...,fd=4))
+```
+
+**Step 4: Test locally on the server**
+
+```bash
+curl -I http://localhost
+```
+
+<!-- replace the output below with your own -->
+```
+HTTP/1.1 200 OK
+```
+
+The site works from the server itself, but not from another machine. That points to the network path or the firewall.
+
+**Step 5: Check the firewall**
+
+```bash
+firewall-cmd --list-all
+```
+
+<!-- replace the output below with your own -->
+```
+public (active)
+  target: default
+  interfaces: ens160
+  services: cockpit dhcpv6-client ssh
+```
+
+`http` is missing from `services`.
+
+**Step 6: Compare runtime with permanent**
+
+```bash
+firewall-cmd --list-services
+firewall-cmd --permanent --list-services
+```
+
+<!-- replace the output below with your own -->
+```
+cockpit dhcpv6-client ssh
+cockpit dhcpv6-client http ssh
+```
+
+The runtime list has no `http`, but the permanent list still has it. This means the rule was removed only from the running firewall.
+
+## 5. Root cause
+
+The `http` service was removed from the running firewalld configuration, so port 80 traffic from other machines was dropped. Apache itself was healthy.
+
+## 6. Fix
+
+Because the permanent configuration still had `http`, a reload restores it:
+
+```bash
+sudo firewall-cmd --reload
+sudo firewall-cmd --list-services
+```
+
+<!-- replace the output below with your own -->
+```
+cockpit dhcpv6-client http ssh
+```
+
+Verify from the Windows PC:
+
+```powershell
+Test-NetConnection -ComputerName 192.168.118.XXX -Port 80
+```
+
+```
+ComputerName     : 192.168.118.XXX
+RemoteAddress    : 192.168.118.XXX
+RemotePort       : 80
+InterfaceAlias   : VMware Network Adapter VMnet8
+SourceAddress    : 192.168.118.XXX
+TcpTestSucceeded : True
+```
+
+(If `http` had been missing from the permanent list too, the fix would be `sudo firewall-cmd --permanent --add-service=http` followed by `sudo firewall-cmd --reload`.)
+
+## 7. Prevention
+
+- Make firewall changes with `--permanent`, then run `--reload`.
+- After any firewall change, compare the two lists. If they differ, a change will disappear after a reboot, or it has not been applied yet:
+
+```bash
+firewall-cmd --list-services
+firewall-cmd --permanent --list-services
+```
+
+- After changing the firewall, always test from another machine, not only with `curl localhost`.
+
+## 8. What I learned
+
+- "Service is running" does not mean "service is reachable".
+- Local `curl` can succeed while remote users fail, because local traffic does not go through the same firewall rules.
+- Connection refused = nothing listening. Timeout = usually a firewall dropping packets.
+- Runtime and permanent firewalld configurations are separate.
