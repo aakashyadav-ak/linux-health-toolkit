@@ -1,0 +1,207 @@
+# Incident 03: 403 Forbidden
+
+| | |
+|---|---|
+| **Priority** | P2 (one page or file not accessible, the rest of the site works) |
+| **Server** | RHEL 10 at 192.168.118.130 |
+| **Affected component** | Apache (`httpd`), SELinux labels, file permissions |
+| **Result** | Both causes found and fixed with SELinux still in Enforcing mode. |
+
+## 1. Symptom
+
+A user opens a page on the site and gets "403 Forbidden". The site itself works, only this file is blocked.
+
+## 2. Baseline
+
+```bash
+curl -I http://localhost/
+getenforce
+```
+
+<!-- replace the output below with your own -->
+```
+HTTP/1.1 200 OK
+Enforcing
+```
+
+---
+
+# Part A: wrong SELinux label
+
+## 3A. How I caused it
+
+I created a page in my home folder and moved it into the web folder. `mv` keeps the old SELinux label, while `cp` would use the label of the new folder.
+
+```bash
+echo "<h1>Hello from test page</h1>" > ~/test.html
+sudo mv ~/test.html /var/www/html/test.html
+ls -lZ /var/www/html/test.html
+curl -I http://localhost/test.html
+```
+
+<!-- replace the output below with your own -->
+```
+-rw-r--r--. 1 root root unconfined_u:object_r:admin_home_t:s0 31 Dec  6 15:10 /var/www/html/test.html
+HTTP/1.1 403 Forbidden
+```
+
+## 4A. Diagnosis (in order)
+
+**Step 1: Check normal permissions**
+
+```bash
+namei -l /var/www/html/test.html
+```
+
+<!-- replace the output below with your own -->
+```
+f: /var/www/html/test.html
+dr-xr-xr-x root   root   /
+drwxr-xr-x root   root   var
+drwxr-xr-x root   root   www
+drwxr-xr-x apache apache html
+-rw-r--r-- root   root   test.html
+```
+
+All folders can be entered and the file is readable by everyone (`644`). Normal permissions are fine, so this is not a permission problem.
+
+**Step 2: Check the Apache error log**
+
+```bash
+sudo tail -n 5 /var/log/httpd/error_log
+```
+
+<!-- replace the output below with your own -->
+```
+(13)Permission denied: [client ::1:...] AH00132: file permissions deny server access: /var/www/html/test.html
+```
+
+"Permission denied" even though permissions are fine suggests SELinux.
+
+**Step 3: Check SELinux denials**
+
+```bash
+sudo ausearch -m avc -ts recent
+```
+
+<!-- replace the output below with your own -->
+```
+type=AVC msg=audit(...): avc: denied { read } for pid=... comm="httpd" name="test.html" ... scontext=system_u:system_r:httpd_t:s0 tcontext=unconfined_u:object_r:admin_home_t:s0 tclass=file permissive=0
+```
+
+The Apache process (`httpd_t`) was denied reading a file labelled `admin_home_t`.
+
+**Step 4: Compare labels with a working file**
+
+```bash
+ls -Z /var/www/html/index.php /var/www/html/test.html
+sudo restorecon -nv /var/www/html/test.html
+```
+
+<!-- replace the output below with your own -->
+```
+system_u:object_r:httpd_sys_content_t:s0 /var/www/html/index.php
+unconfined_u:object_r:admin_home_t:s0    /var/www/html/test.html
+Would relabel /var/www/html/test.html from unconfined_u:object_r:admin_home_t:s0 to unconfined_u:object_r:httpd_sys_content_t:s0
+```
+
+`restorecon -n` is a dry run. It shows the label the file should have.
+
+## 5A. Root cause
+
+The file was moved from a home folder with `mv`, so it kept the label `admin_home_t`. SELinux does not allow Apache (`httpd_t`) to read files with that label.
+
+## 6A. Fix
+
+```bash
+sudo restorecon -v /var/www/html/test.html
+ls -Z /var/www/html/test.html
+curl -I http://localhost/test.html
+```
+
+<!-- replace the output below with your own -->
+```
+Relabeled /var/www/html/test.html from unconfined_u:object_r:admin_home_t:s0 to unconfined_u:object_r:httpd_sys_content_t:s0
+HTTP/1.1 200 OK
+```
+
+SELinux stayed in Enforcing mode. Switching to permissive mode (`setenforce 0`) can prove SELinux is the cause, but it must be switched back immediately with `setenforce 1`. It is not a fix.
+
+---
+
+# Part B: wrong file permissions
+
+## 3B. How I caused it
+
+A file created inside `/var/www/html` gets the correct label, so only the permissions are wrong here.
+
+```bash
+echo "<h1>Permission test</h1>" | sudo tee /var/www/html/test2.html
+sudo chmod 600 /var/www/html/test2.html
+ls -lZ /var/www/html/test2.html
+curl -I http://localhost/test2.html
+```
+
+<!-- replace the output below with your own -->
+```
+-rw-------. 1 root root unconfined_u:object_r:httpd_sys_content_t:s0 ... /var/www/html/test2.html
+HTTP/1.1 403 Forbidden
+```
+
+## 4B. Diagnosis
+
+```bash
+ls -lZ /var/www/html/test2.html
+sudo tail -n 3 /var/log/httpd/error_log
+sudo ausearch -m avc -ts recent
+```
+
+- The label is `httpd_sys_content_t`, which is correct.
+- The mode is `600` and the owner is `root`, so the `apache` user cannot read the file.
+- The error log shows "Permission denied", but there is **no new AVC denial** for `test2.html`.
+
+## 5B. Root cause
+
+The file mode `600` (owner `root`) did not allow the Apache user to read it.
+
+## 6B. Fix
+
+```bash
+sudo chmod 644 /var/www/html/test2.html
+curl -I http://localhost/test2.html
+```
+
+<!-- replace the output below with your own -->
+```
+HTTP/1.1 200 OK
+```
+
+## Clean up
+
+```bash
+sudo rm /var/www/html/test.html /var/www/html/test2.html
+```
+
+---
+
+## 7. How to tell the two causes apart
+
+| | SELinux label (Part A) | File permissions (Part B) |
+|---|---|---|
+| `ls -l` mode | fine (`644`) | too strict (`600`) |
+| `ls -Z` label | wrong (`admin_home_t`) | correct (`httpd_sys_content_t`) |
+| `ausearch -m avc` | shows `denied` for `httpd_t` | nothing new |
+| Fix | `restorecon` | `chmod` / `chown` |
+
+## 8. Prevention
+
+- Use `cp` instead of `mv` when putting files into a web folder, or run `restorecon -Rv /var/www/html` after moving files.
+- For a custom web folder, add a permanent rule with `semanage fcontext -a -t httpd_sys_content_t "/path(/.*)?"` and then run `restorecon -Rv /path`.
+- Web files should normally be readable by the `apache` user (for example mode `644`, folders `755`).
+- Keep SELinux in Enforcing mode and check `ausearch -m avc -ts recent` before changing permissions.
+
+## 9. What I learned
+
+- A 403 means the server found the file but is not allowed to serve it, which is different from 404 (file not found).
+- When normal permissions look right but access is still denied, check SELinux.
+- `restorecon` resets a file to the label its path should have. `mv` keeps the old label, `cp` does not.

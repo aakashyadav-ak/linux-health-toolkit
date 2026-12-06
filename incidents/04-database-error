@@ -1,0 +1,248 @@
+# Incident 04: "Error establishing a database connection"
+
+| | |
+|---|---|
+| **Priority** | P1 (every page of the site fails) |
+| **Server** | RHEL 10 at 192.168.118.130 |
+| **Affected components** | MySQL 8.4 (`mysqld`), WordPress `wp-config.php` |
+| **Result** | Two causes found and fixed: MySQL stopped, and a wrong password in the config. |
+
+> Real passwords are never written in this report. `<DB_PASSWORD>` is a placeholder.
+
+## 1. Symptom
+
+Every page of the site shows "Error establishing a database connection". Unlike a 403 (Incident 03), the whole site is affected, and the HTTP status is 500.
+
+## 2. Baseline
+
+```bash
+curl -I http://localhost/
+systemctl is-active httpd php-fpm mysqld
+sudo ss -tlnp | grep -E ':80 |:3306'
+```
+
+<!-- replace the output below with your own -->
+```
+HTTP/1.1 200 OK
+active
+active
+active
+LISTEN 0 511     *:80          ...
+LISTEN 0 151     127.0.0.1:3306 ...
+```
+
+---
+
+# Part A: MySQL is stopped
+
+## 3A. How I caused it
+
+```bash
+sudo systemctl stop mysqld
+```
+
+## 4A. Diagnosis (in order)
+
+**Step 1: Look at the symptom**
+
+```bash
+curl -I http://localhost/
+curl -s http://localhost/ | grep -i "database"
+```
+
+<!-- replace the output below with your own -->
+```
+HTTP/1.1 500 Internal Server Error
+<h1>Error establishing a database connection</h1>
+```
+
+WordPress returns HTTP 500 when it cannot reach its database.
+
+**Step 2: Check each part of the chain**
+
+```bash
+systemctl is-active httpd php-fpm
+systemctl status mysqld --no-pager
+sudo ss -tlnp | grep ':3306'
+sudo journalctl -u mysqld -n 8 --no-pager
+```
+
+<!-- replace the output below with your own -->
+```
+active
+active
+○ mysqld.service - MySQL 8.4 database server
+     Active: inactive (dead) since ...
+(ss prints nothing)
+... systemd[1]: Stopped MySQL 8.4 database server.
+```
+
+Apache and PHP-FPM are running. MySQL is stopped and nothing listens on port 3306.
+
+**Step 3: Test the database login directly**
+
+```bash
+mysql -u wpuser -p wordpress -e "SELECT 1;"
+```
+
+<!-- replace the output below with your own -->
+```
+ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/var/lib/mysql/mysql.sock' (2)
+```
+
+Error 2002 means the client cannot reach the server at all.
+
+## 5A. Root cause
+
+The `mysqld` service was stopped, so WordPress could not connect to the database.
+
+## 6A. Fix
+
+```bash
+sudo systemctl start mysqld
+mysql -u wpuser -p wordpress -e "SELECT 1;"
+curl -I http://localhost/
+```
+
+<!-- replace the output below with your own -->
+```
++---+
+| 1 |
++---+
+| 1 |
++---+
+HTTP/1.1 200 OK
+```
+
+## 7A. Prevention
+
+```bash
+systemctl is-enabled mysqld
+systemctl show mysqld -p Restart -p RestartUSec
+```
+
+<!-- replace the output below with your own -->
+```
+enabled
+Restart=on-failure
+RestartUSec=5s
+```
+
+<!-- If Restart=no, add this drop-in and mention it here:
+sudo mkdir -p /etc/systemd/system/mysqld.service.d
+sudo vim /etc/systemd/system/mysqld.service.d/override.conf
+  [Service]
+  Restart=on-failure
+  RestartSec=5
+sudo systemctl daemon-reload
+-->
+
+---
+
+# Part B: wrong password in wp-config.php
+
+## 3B. How I caused it
+
+I saved a backup **outside** the web folder. A backup such as `wp-config.php.bak` inside `/var/www/html` would be served as plain text and expose the database password.
+
+```bash
+sudo cp -a /var/www/html/wp-config.php /root/wp-config.php.bak
+sudo vim /var/www/html/wp-config.php
+```
+
+In the file I changed the line `define( 'DB_PASSWORD', ... );` to a wrong value, then saved.
+
+## 4B. Diagnosis (in order)
+
+**Step 1: Check that all services are healthy**
+
+```bash
+systemctl is-active httpd php-fpm mysqld
+sudo ss -tlnp | grep ':3306'
+curl -I http://localhost/
+```
+
+<!-- replace the output below with your own -->
+```
+active
+active
+active
+LISTEN 0 151 127.0.0.1:3306 ...
+HTTP/1.1 500 Internal Server Error
+```
+
+The same error page appears, but MySQL is running and listening. So the problem is not a stopped service.
+
+**Step 2: Check which database settings WordPress uses (without showing the password)**
+
+```bash
+sudo grep -E "DB_(NAME|USER|HOST)" /var/www/html/wp-config.php
+```
+
+<!-- replace the output below with your own -->
+```
+define( 'DB_NAME', 'wordpress' );
+define( 'DB_USER', 'wpuser' );
+define( 'DB_HOST', 'localhost' );
+```
+
+**Step 3: Test the database login**
+
+```bash
+mysql -u wpuser -p<WRONG_PASSWORD> wordpress -e "SELECT 1;"
+mysql -u wpuser -p wordpress -e "SELECT 1;"
+```
+
+<!-- replace the output below with your own -->
+```
+ERROR 1045 (28000): Access denied for user 'wpuser'@'localhost' (using password: YES)
+(the second command, with the real password typed at the prompt, returns the result 1)
+```
+
+The correct password works, so the database is fine. Error 1045 means the server was reached but the password was rejected. The password in `wp-config.php` does not match the database user's password.
+
+## 5B. Root cause
+
+The `DB_PASSWORD` value in `wp-config.php` did not match the password of the MySQL user `wpuser`.
+
+## 6B. Fix
+
+I restored the saved configuration. The `-a` option keeps the owner and the SELinux label.
+
+```bash
+sudo cp -a /root/wp-config.php.bak /var/www/html/wp-config.php
+ls -lZ /var/www/html/wp-config.php
+curl -I http://localhost/
+```
+
+<!-- replace the output below with your own -->
+```
+-rw-r--r--. 1 apache apache system_u:object_r:httpd_sys_content_t:s0 ... /var/www/html/wp-config.php
+HTTP/1.1 200 OK
+```
+
+No restart was needed. PHP reads the file again on each request.
+
+## 7B. Prevention
+
+- Keep a backup of `wp-config.php` **outside** the web root before editing it.
+- After changing a database password, update `wp-config.php` and test with `mysql -u wpuser -p wordpress` at the same time.
+- Never leave `.bak`, `.old`, or `~` files with passwords inside the web folder.
+
+---
+
+## 8. How to tell the two causes apart
+
+| | Part A: MySQL stopped | Part B: wrong password |
+|---|---|---|
+| `systemctl is-active mysqld` | `inactive` | `active` |
+| `ss -tlnp \| grep 3306` | nothing | listening |
+| `mysql -u wpuser -p ...` | `ERROR 2002` (cannot connect) | `ERROR 1045` (access denied) |
+| Fix | `systemctl start mysqld` | correct the password in `wp-config.php` |
+
+## 9. What I learned
+
+- WordPress shows the same message for different database problems, so I must test each link in the chain: Apache, PHP-FPM, MySQL service, port, login.
+- `ERROR 2002` means the server cannot be reached. `ERROR 1045` means it was reached but rejected the password.
+- A MySQL "Access denied for user" error is not the same as an SELinux "access denied" (see `docs/01-setup.md`, section 7). SELinux problems appear as `avc: denied` lines in `ausearch`.
+- Backups of config files with passwords must stay out of the web root.
